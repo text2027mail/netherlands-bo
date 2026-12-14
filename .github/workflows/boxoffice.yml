@@ -1,0 +1,97 @@
+name: NL Boxoffice (Today)
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'   # every 2 hours UTC
+  workflow_dispatch:
+
+concurrency:
+  group: nl-boxoffice
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 curl_cffi cloudscraper cryptography
+
+      - name: Decrypt main.py → /tmp/nl_scraper.py
+        env:
+          CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          MAGIC, SALT_LEN, NONCE_LEN, ITER = b"PYENC1", 16, 12, 600_000
+          src, dst = Path("main.py"), Path("/tmp/nl_scraper.py")
+          if not src.exists(): sys.exit("✗ main.py not found")
+          data = src.read_bytes()
+          if not data.startswith(MAGIC): sys.exit("✗ main.py missing PYENC1 magic")
+          body = data[len(MAGIC):]
+          salt, nonce, ct = body[:SALT_LEN], body[SALT_LEN:SALT_LEN+NONCE_LEN], body[SALT_LEN+NONCE_LEN:]
+          pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
+          if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
+          key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=ITER).derive(pw.encode())
+          try: dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
+          except Exception as exc: sys.exit(f"✗ Decrypt failed: {exc}")
+          print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
+          PY
+
+      - name: Compute Amsterdam today
+        run: |
+          TARGET=$(TZ='Europe/Amsterdam' date +%Y-%m-%d)
+          echo "TARGET_DATE=$TARGET" >> "$GITHUB_ENV"
+          echo "Amsterdam today: $TARGET"
+
+      - name: Run boxoffice scrape (retry on push failure)
+        env:
+          TARGET_DATE:      ${{ env.TARGET_DATE }}
+          GH_TOKEN:         ${{ secrets.NL_REPO_PAT }}
+          GH_REPO:          text2027mail/netherlands
+          GH_BRANCH:        main
+          FLARESOLVERR_URL: ''
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set +e
+          MAX_ATTEMPTS=3
+          for attempt in $(seq 1 $MAX_ATTEMPTS); do
+            echo "══════════ Attempt $attempt / $MAX_ATTEMPTS — NL boxoffice ($TARGET_DATE) ══════════"
+            python -u /tmp/nl_scraper.py --mode-label boxoffice --scope indian --chains vue,pathe,kinepolis,independent
+            rc=$?
+            case $rc in
+              0) echo "✓ Success on attempt $attempt"; exit 0 ;;
+              1) echo "✗ No data (rc=1) — not retrying"; exit 1 ;;
+              3) echo "✗ Auth/repo check failed (rc=3) — not retrying"; exit 3 ;;
+              2)
+                if [ $attempt -lt $MAX_ATTEMPTS ]; then
+                  wait=$((attempt * 30))
+                  echo "⚠ Push failed (rc=2) — retry in ${wait}s"
+                  sleep $wait
+                else
+                  echo "✗ Push failed after $MAX_ATTEMPTS attempts"; exit 2
+                fi ;;
+              *) echo "⚠ Unexpected rc=$rc — retry in 15s"; sleep 15 ;;
+            esac
+          done
+          exit 2
+
+      - name: Wipe decrypted source
+        if: always()
+        run: rm -f /tmp/nl_scraper.py
