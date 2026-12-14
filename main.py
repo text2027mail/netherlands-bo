@@ -1,24 +1,17 @@
 #!/usr/bin/env python3
 """
 Netherlands Indian Cinema Box-Office & Advance-Booking Tracker
-(+ GitHub private-repo sync)
+(+ GitHub private-repo sync, + null-gross estimation, + precision-tier merge)
 
 Modes:
-  --mode-label boxoffice  → scrape today, write to {output}/boxoffice/DDMMYYYY.json
-                            seeds from {output}/advance/DDMMYYYY.json first
-  --mode-label advance    → scrape target date, write to {output}/advance/DDMMYYYY.json
-  --mode-label custom     → same as advance (alias)
+  --mode-label boxoffice  → scrape today, seeds from advance/ first, writes boxoffice/
+  --mode-label advance    → scrape target date, writes advance/
+  --mode-label custom     → alias for advance
 
-GitHub sync (optional, enables public-Actions → private-repo flow):
-  Env vars:
-    GH_TOKEN   — PAT with contents:write on GH_REPO
-    GH_REPO    — text2027mail/netherlands
-    GH_BRANCH  — default: main
-  Behaviour:
-    • Before scrape: pulls advance/DDMMYYYY.json + boxoffice/DDMMYYYY.json (+ both index.json)
-    • After scrape: merges prior → fresh, recomputes summary/chains, PUTs back
-    • If --output is passed explicitly, GH sync is disabled (local test mode)
-    • Exit codes: 0 ok · 1 no data · 2 push failed · 3 auth pre-check failed
+GitHub sync (optional):
+  Env: GH_TOKEN, GH_REPO, GH_BRANCH (default main)
+  Explicit --output disables sync.
+  Exit codes: 0 ok · 1 no data · 2 push failed · 3 auth pre-check failed
 """
 
 from __future__ import annotations
@@ -63,13 +56,22 @@ VUE_SOLD_STATUSES = {1, 4, 8, 9, 10, 11}
 VUE_RESERVED_STATUSES = {4, 8, 10}
 VUE_NOT_BOOKABLE = 12
 
-# ─── GH sync config ──────────────────────────────────────────────────────
+# ─── GH sync + behavior config ─────────────────────────────────────────
 GH_TOKEN_ENV = "GH_TOKEN"
 GH_REPO_ENV = "GH_REPO"
 GH_BRANCH_ENV = "GH_BRANCH"
 GH_DEFAULT_BRANCH = "main"
 MODE_LABEL = os.environ.get("MODE_LABEL", "advance").strip() or "advance"
 ENABLE_ADVANCE_SEED = os.environ.get("ENABLE_ADVANCE_SEED", "true").lower() in ("1", "true", "yes")
+NORMALIZE_CINEMA_KEY = os.environ.get("NORMALIZE_CINEMA_KEY", "false").lower() in ("1", "true", "yes")
+ESTIMATED_ATP_FALLBACK = float(os.environ.get("ESTIMATED_ATP_EUR", "12.50"))
+
+_PRECISION_RANK = {
+    "schedule_only": 0,
+    "capacity_only": 1,
+    "live_occupancy": 2,
+    "live_seat_map": 2,
+}
 
 
 @dataclass(frozen=True)
@@ -239,10 +241,10 @@ class ResilientHttpClient:
             self._profile_idx += 1
             return prof
 
-    def _build_headers(self, url: str, prof: BrowserProfile, extra: Optional[Dict[str, str]], expect_json: bool) -> Dict[str, str]:
+    def _build_headers(self, url, prof, extra, expect_json):
         parsed = urlparse(url)
         host = parsed.hostname or ""
-        headers: Dict[str, str] = {
+        headers = {
             "User-Agent": prof.user_agent,
             "Accept": ("application/json, text/plain, */*" if expect_json else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
             "Accept-Language": prof.accept_language,
@@ -262,7 +264,7 @@ class ResilientHttpClient:
                 headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items())
         return headers
 
-    def _store_cookies(self, host: str, cookies_dict: Dict[str, str]) -> None:
+    def _store_cookies(self, host, cookies_dict):
         if not cookies_dict or not host:
             return
         with self._lock:
@@ -270,7 +272,7 @@ class ResilientHttpClient:
             jar.update(cookies_dict)
 
     @staticmethod
-    def _is_challenge_block(status: int, text: str) -> bool:
+    def _is_challenge_block(status, text):
         if status in (403, 429, 503, 520, 521, 522, 523, 524):
             return True
         head = text[:2000].lower()
@@ -329,7 +331,7 @@ class ResilientHttpClient:
             return None
         if not fs_url.endswith("/v1"):
             fs_url = f"{fs_url.rstrip('/')}/v1"
-        payload: Dict[str, Any] = {
+        payload = {
             "cmd": "request.post" if method == "POST" else "request.get",
             "url": url, "maxTimeout": 45000,
         }
@@ -357,7 +359,7 @@ class ResilientHttpClient:
                     if ws:
                         browser = p.chromium.connect_over_cdp(ws)
                     else:
-                        launch_opts: Dict[str, Any] = {"headless": True}
+                        launch_opts = {"headless": True}
                         if proxy:
                             launch_opts["proxy"] = {"server": proxy.url}
                         browser = p.chromium.launch(**launch_opts)
@@ -417,8 +419,8 @@ class ResilientHttpClient:
 
         last_status = 0
         last_text = ""
-        last_headers: requests.structures.CaseInsensitiveDict[str] = requests.structures.CaseInsensitiveDict()
-        last_err: Optional[Exception] = None
+        last_headers = requests.structures.CaseInsensitiveDict()
+        last_err = None
 
         for attempt in range(max_retries + 1):
             prof = self._next_profile(prefer_mobile)
@@ -618,8 +620,27 @@ def _norm_venue_key(name):
     return re.sub(r"[^a-z0-9]+", "", cleaned).strip()
 
 
+_NL_CITY_TAIL_RE = re.compile(
+    r"\b(amsterdam|rotterdam|den haag|the hague|utrecht|eindhoven|breda|groningen|"
+    r"nijmegen|arnhem|haarlem|zoetermeer|delft|tilburg|almere|maastricht|leeuwarden|"
+    r"zwolle|ede|oss|emmen|enschede|dordrecht|schiedam|zaandam|helmond|purmerend|"
+    r"vlaardingen|gorinchem|kerkrade|hoorn|scheveningen|spuimarkt|arena|noord|"
+    r"leidsche rijn|jaarbeurs|rembrandt|de kuip|schouwburgplein|buitenhof|ypenburg|"
+    r"stappegoor|de pijp|vu)\b",
+    re.I,
+)
+
+
+def _norm_cinema_key(name: str) -> str:
+    """Strip trailing city/branch tokens so venue renames don't orphan records.
+    Off by default — set NORMALIZE_CINEMA_KEY=true to enable."""
+    n = (name or "").lower()
+    n = _NL_CITY_TAIL_RE.sub(" ", n)
+    return re.sub(r"[^a-z0-9]+", " ", n).strip()
+
+
 # ---------------------------------------------------------------------------
-# VENUE REGISTRIES
+# VENUE REGISTRIES (unchanged from previous version)
 # ---------------------------------------------------------------------------
 
 KINEPOLIS_VENUES = [
@@ -1745,11 +1766,10 @@ def scrape_independent(target_date, scope):
 
 
 # ---------------------------------------------------------------------------
-# MERGE / AGGREGATE / WRITE / GH-SYNC
+# MERGE / AGGREGATE / ESTIMATION (FIXED)
 # ---------------------------------------------------------------------------
 
 def date_to_filename(date_str: str) -> str:
-    """'2026-12-15' -> '15122026.json'"""
     yyyy, mm, dd = date_str.split("-")
     return f"{dd}{mm}{yyyy}.json"
 
@@ -1759,35 +1779,167 @@ def mode_subdir(mode_label: str) -> str:
 
 
 def _show_key(s: Dict[str, Any]) -> str:
+    """Stable per-showtime key. Title always normalized. Cinema normalized only if enabled."""
+    cinema = str(s.get("cinema", ""))
+    if NORMALIZE_CINEMA_KEY:
+        cinema = _norm_cinema_key(cinema)
     return "|".join([
         str(s.get("chain", "")),
-        str(s.get("cinema", "")),
+        cinema,
         str(s.get("date", "")),
         str(s.get("start_time", "")),
-        str(s.get("movie_title", "")),
+        _norm_title_key(str(s.get("movie_title", ""))),
     ])
 
 
 def _merge_show(old: Optional[Dict[str, Any]], new: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Merge two showtime records (same key).
-    - Live data (live_seat_map) beats schedule_only
-    - When both live: higher sold wins
-    - Otherwise fresh wins (fresher scrape)"""
+    """Precision-tier aware merge.
+
+    Rules (highest priority first):
+      1. Higher precision tier wins  (live_seat_map == live_occupancy > capacity_only > schedule_only)
+      2. Within same tier: higher tickets_sold wins
+      3. Neither has tickets_sold: fresh wins
+      4. If old exists, never return None
+    """
     if not old:
         return new  # type: ignore
     if not new:
         return old
-    old_live = old.get("data_precision") == "live_seat_map" and old.get("tickets_sold") is not None
-    new_live = new.get("data_precision") == "live_seat_map" and new.get("tickets_sold") is not None
-    if new_live and not old_live:
+
+    old_rank = _PRECISION_RANK.get(old.get("data_precision") or "schedule_only", 0)
+    new_rank = _PRECISION_RANK.get(new.get("data_precision") or "schedule_only", 0)
+
+    if new_rank > old_rank:
         return new
-    if old_live and not new_live:
+    if old_rank > new_rank:
         return old
-    if old_live and new_live:
-        old_sold = old.get("tickets_sold") or 0
-        new_sold = new.get("tickets_sold") or 0
+
+    old_sold = old.get("tickets_sold")
+    new_sold = new.get("tickets_sold")
+    if old_sold is not None and new_sold is not None:
         return new if new_sold >= old_sold else old
+    if old_sold is None and new_sold is not None:
+        return new
+    if old_sold is not None and new_sold is None:
+        return old
     return new
+
+
+def _fill_estimated_gross(rows: List[Dict[str, Any]]) -> float:
+    """Annotate each row with estimated_gross_eur / estimated_atp_eur / gross_source.
+
+    reference_atp is derived from rows that DO report real EUR (Vue) so Pathé's
+    estimate is anchored to observed Dutch pricing, not a hardcoded guess.
+
+    Mutates rows in place. Returns the reference ATP used.
+    """
+    live_rows = [r for r in rows if r.get("gross_eur") is not None and r.get("tickets_sold")]
+    if live_rows:
+        total_live_tix = sum(r["tickets_sold"] for r in live_rows)
+        total_live_gross = sum(r["gross_eur"] for r in live_rows)
+        ref_atp = round(total_live_gross / total_live_tix, 2) if total_live_tix > 0 else ESTIMATED_ATP_FALLBACK
+    else:
+        ref_atp = ESTIMATED_ATP_FALLBACK
+
+    for r in rows:
+        sold = r.get("tickets_sold")
+        gross = r.get("gross_eur")
+        if gross is not None:
+            r["estimated_gross_eur"] = gross
+            r["estimated_atp_eur"] = r.get("avg_ticket_price_eur")
+            r["gross_source"] = "live"
+        elif sold is not None and sold > 0:
+            r["estimated_gross_eur"] = round(sold * ref_atp, 2)
+            r["estimated_atp_eur"] = ref_atp
+            r["gross_source"] = "estimated"
+        else:
+            r["estimated_gross_eur"] = None
+            r["estimated_atp_eur"] = None
+            r["gross_source"] = "unknown"
+    return ref_atp
+
+
+def compute_summary_and_chains(rows: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    ref_atp = _fill_estimated_gross(rows)
+
+    total_sold = sum(r.get("tickets_sold") or 0 for r in rows)
+    total_gross_live = round(sum(r.get("gross_eur") or 0.0 for r in rows), 2)
+    total_gross_est = round(sum(r.get("estimated_gross_eur") or 0.0 for r in rows), 2)
+
+    live_sold_with_gross = sum(
+        r.get("tickets_sold") or 0 for r in rows
+        if r.get("gross_eur") is not None and r.get("tickets_sold") is not None
+    )
+    avg_live = round(total_gross_live / live_sold_with_gross, 2) if live_sold_with_gross > 0 else None
+    avg_est = round(total_gross_est / total_sold, 2) if total_sold > 0 else None
+
+    live_seats = sum(r.get("total_seats") or 0 for r in rows if r.get("data_precision") == "live_seat_map")
+    sold_tracked_seats = sum(
+        r.get("total_seats") or 0 for r in rows
+        if r.get("tickets_sold") is not None and r.get("total_seats") is not None
+    )
+    total_cap = sum(r.get("total_seats") or 0 for r in rows)
+
+    chain_summary: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        ch = r.get("chain", "Unknown")
+        bucket = chain_summary.setdefault(ch, {
+            "showtimes": 0, "cinemas": set(), "tickets_sold": 0,
+            "gross_live": 0.0, "gross_est": 0.0,
+            "live_sold_with_gross": 0, "sold_est": 0,
+            "sold_tracked_seats": 0, "retrieval_methods": set(),
+        })
+        bucket["showtimes"] += 1
+        bucket["cinemas"].add(r.get("cinema", ""))
+        if r.get("tickets_sold") is not None:
+            bucket["tickets_sold"] += r["tickets_sold"]
+            bucket["sold_est"] += r["tickets_sold"]
+            if r.get("total_seats") is not None:
+                bucket["sold_tracked_seats"] += r["total_seats"]
+        if r.get("gross_eur") is not None:
+            bucket["gross_live"] += r["gross_eur"]
+            if r.get("tickets_sold") is not None:
+                bucket["live_sold_with_gross"] += r["tickets_sold"]
+        if r.get("estimated_gross_eur") is not None:
+            bucket["gross_est"] += r["estimated_gross_eur"]
+        if r.get("retrieval_method"):
+            bucket["retrieval_methods"].add(r["retrieval_method"])
+
+    chains_out = []
+    for ch_name, b in chain_summary.items():
+        g_live = round(b["gross_live"], 2)
+        g_est = round(b["gross_est"], 2)
+        atp_live = round(g_live / b["live_sold_with_gross"], 2) if b["live_sold_with_gross"] > 0 else None
+        atp_est = round(g_est / b["sold_est"], 2) if b["sold_est"] > 0 else None
+        occ = round((b["tickets_sold"] / b["sold_tracked_seats"]) * 100.0, 1) if b["sold_tracked_seats"] > 0 else None
+        chains_out.append({
+            "chain": ch_name,
+            "cinemas_active": len(b["cinemas"]),
+            "showtimes": b["showtimes"],
+            "tickets_sold": b["tickets_sold"],
+            "gross_eur": g_live,
+            "estimated_gross_eur": g_est,
+            "avg_ticket_price_eur": atp_live,
+            "estimated_avg_ticket_price_eur": atp_est,
+            "occupancy_pct": occ,
+            "retrieval_methods": sorted(b["retrieval_methods"]),
+        })
+
+    summary = {
+        "showtimes": len(rows),
+        "live_tickets_sold": total_sold,
+        "live_gross_eur": total_gross_live,
+        "gross_sold_tickets": live_sold_with_gross,
+        "avg_ticket_price_eur": avg_live,
+        "estimated_gross_eur": total_gross_est,
+        "estimated_avg_ticket_price_eur": avg_est,
+        "reference_atp_eur": ref_atp,
+        "live_seat_map_capacity": live_seats,
+        "sold_tracked_capacity": sold_tracked_seats,
+        "total_tracked_capacity": total_cap,
+        "avg_live_occupancy_pct": round((total_sold / sold_tracked_seats) * 100.0, 1) if sold_tracked_seats else None,
+    }
+    return summary, chains_out
 
 
 def _load_prior_showtimes(path: Path) -> List[Dict[str, Any]]:
@@ -1801,78 +1953,13 @@ def _load_prior_showtimes(path: Path) -> List[Dict[str, Any]]:
         return []
 
 
-def compute_summary_and_chains(rows: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    """Compute summary + chains aggregates from showtimes list."""
-    total_sold = sum(r.get("tickets_sold") or 0 for r in rows)
-    total_gross = round(sum(r.get("gross_eur") or 0.0 for r in rows), 2)
-    gross_sold_tickets = sum(
-        r.get("tickets_sold") or 0 for r in rows
-        if r.get("gross_eur") is not None and r.get("tickets_sold") is not None
-    )
-    avg_ticket_price = round(total_gross / gross_sold_tickets, 2) if gross_sold_tickets > 0 else None
-    live_seats = sum(r.get("total_seats") or 0 for r in rows if r.get("data_precision") == "live_seat_map")
-    sold_tracked_seats = sum(
-        r.get("total_seats") or 0 for r in rows
-        if r.get("tickets_sold") is not None and r.get("total_seats") is not None
-    )
-    total_cap = sum(r.get("total_seats") or 0 for r in rows)
-
-    chain_summary: Dict[str, Dict[str, Any]] = {}
-    for r in rows:
-        ch = r.get("chain", "Unknown")
-        bucket = chain_summary.setdefault(ch, {
-            "showtimes": 0, "cinemas": set(), "tickets_sold": 0, "gross_eur": 0.0,
-            "gross_sold_tickets": 0, "sold_tracked_seats": 0, "retrieval_methods": set(),
-        })
-        bucket["showtimes"] += 1
-        bucket["cinemas"].add(r.get("cinema", ""))
-        if r.get("tickets_sold") is not None and r.get("total_seats") is not None:
-            bucket["tickets_sold"] += r["tickets_sold"]
-            bucket["sold_tracked_seats"] += r["total_seats"]
-        if r.get("gross_eur") is not None:
-            bucket["gross_eur"] += r["gross_eur"]
-            if r.get("tickets_sold") is not None:
-                bucket["gross_sold_tickets"] += r["tickets_sold"]
-        if r.get("retrieval_method"):
-            bucket["retrieval_methods"].add(r["retrieval_method"])
-
-    chains_out = []
-    for ch_name, b in chain_summary.items():
-        g_eur = round(b["gross_eur"], 2)
-        atp = round(g_eur / b["gross_sold_tickets"], 2) if b["gross_sold_tickets"] > 0 else None
-        occ = round((b["tickets_sold"] / b["sold_tracked_seats"]) * 100.0, 1) if b["sold_tracked_seats"] > 0 else None
-        chains_out.append({
-            "chain": ch_name,
-            "cinemas_active": len(b["cinemas"]),
-            "showtimes": b["showtimes"],
-            "tickets_sold": b["tickets_sold"],
-            "gross_eur": g_eur,
-            "avg_ticket_price_eur": atp,
-            "occupancy_pct": occ,
-            "retrieval_methods": sorted(b["retrieval_methods"]),
-        })
-
-    summary = {
-        "showtimes": len(rows),
-        "live_tickets_sold": total_sold,
-        "live_gross_eur": total_gross,
-        "gross_sold_tickets": gross_sold_tickets,
-        "avg_ticket_price_eur": avg_ticket_price,
-        "live_seat_map_capacity": live_seats,
-        "sold_tracked_capacity": sold_tracked_seats,
-        "total_tracked_capacity": total_cap,
-        "avg_live_occupancy_pct": round((total_sold / sold_tracked_seats) * 100.0, 1) if sold_tracked_seats else None,
-    }
-    return summary, chains_out
-
-
 def _resolve_final_showtimes(
     fresh_rows: List[Dict[str, Any]],
     base: Path,
     mode_label: str,
     target_date: str,
 ) -> List[Dict[str, Any]]:
-    """Merge fresh with prior. Boxoffice seeds from advance first."""
+    """Merge fresh with prior. Boxoffice seeds from advance first. No data loss."""
     merged: Dict[str, Dict[str, Any]] = {}
     fname = date_to_filename(target_date)
 
@@ -2013,7 +2100,7 @@ def gh_sync_up(cfg: Dict[str, str], out_dir: Path, target_date: str, mode_label:
 
 def _write_payload(base_out: Path, mode_label: str, target_date: str,
                    showtimes: List[Dict[str, Any]], scope: str) -> Path:
-    """Recompute summary+chains, write {base}/{subdir}/{ddmmyyyy}.json + index.json."""
+    """Recompute summary+chains (with estimated gross), write {base}/{subdir}/{ddmmyyyy}.json + index.json."""
     summary, chains = compute_summary_and_chains(showtimes)
     payload = {
         "date": target_date,
@@ -2024,7 +2111,6 @@ def _write_payload(base_out: Path, mode_label: str, target_date: str,
         "chains": chains,
         "showtimes": showtimes,
     }
-
     subdir = mode_subdir(mode_label)
     out_dir = base_out / subdir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2047,6 +2133,7 @@ def _write_payload(base_out: Path, mode_label: str, target_date: str,
         "showtimes": len(showtimes),
         "live_tickets_sold": summary.get("live_tickets_sold"),
         "live_gross_eur": summary.get("live_gross_eur"),
+        "estimated_gross_eur": summary.get("estimated_gross_eur"),
     }
     index_path.write_text(json.dumps({
         "schema_version": 1,
@@ -2097,7 +2184,7 @@ def main() -> int:
         base_out.mkdir(parents=True, exist_ok=True)
 
     print(f"▸ NL Scraper · date={args.date} · scope={args.scope} · mode={args.mode_label} "
-          f"· base={base_out}")
+          f"· base={base_out} · advance_seed={ENABLE_ADVANCE_SEED} · cinema_norm={NORMALIZE_CINEMA_KEY}")
 
     try:
         HTTP.proxy_pool.run_health_checks()
@@ -2120,7 +2207,6 @@ def main() -> int:
 
         print(f"  ✓ Fresh scrape: {len(all_rows)} showtime(s)")
 
-        # Merge with prior (advance seed for boxoffice, prior same-mode for all)
         merged = _resolve_final_showtimes(all_rows, base_out, args.mode_label, args.date)
         if not merged:
             print("  ⚠ No data to write (fresh + prior both empty)")
@@ -2138,11 +2224,12 @@ def main() -> int:
             "start_time", "end_time", "screen", "data_precision", "retrieval_method",
             "total_seats", "tickets_sold", "reserved_seats", "available_seats",
             "occupancy_pct", "gross_eur", "avg_ticket_price_eur", "ticket_price_range",
+            "estimated_gross_eur", "estimated_atp_eur", "gross_source",
             "status", "booking_url",
         ]
         try:
             with csv_path.open("w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
                 writer.writeheader()
                 for r in merged:
                     writer.writerow(r)
@@ -2151,11 +2238,14 @@ def main() -> int:
 
         summary, _ = compute_summary_and_chains(merged)
         atp_str = f"EUR {summary['avg_ticket_price_eur']:.2f}" if summary["avg_ticket_price_eur"] is not None else "N/A"
+        est_str = f"EUR {summary['estimated_gross_eur']:.2f}" if summary["estimated_gross_eur"] is not None else "N/A"
         print(
             f"[{args.date}] Showtimes={summary['showtimes']} | "
             f"LiveSold={summary['live_tickets_sold']} | "
-            f"Gross=EUR {summary['live_gross_eur']:.2f} | ATP={atp_str} | "
-            f"TrackedSeats={summary['total_tracked_capacity']}"
+            f"LiveGross=EUR {summary['live_gross_eur']:.2f} | "
+            f"EstGross={est_str} | ATP={atp_str} | "
+            f"TrackedSeats={summary['total_tracked_capacity']} | "
+            f"RefATP=EUR {summary['reference_atp_eur']:.2f}"
         )
 
         if sync_enabled:
