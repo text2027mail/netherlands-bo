@@ -1,0 +1,131 @@
+name: NL Custom Advance
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: 'Target date (YYYY-MM-DD)'
+        required: true
+        type: string
+
+concurrency:
+  group: nl-custom-${{ inputs.target_date }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 curl_cffi cloudscraper cryptography
+
+      - name: Validate target date
+        run: |
+          python3 -c "
+          import sys
+          from datetime import date
+          try:
+              date.fromisoformat('${{ inputs.target_date }}')
+          except ValueError as e:
+              print(f'✗ Invalid target_date: {e}')
+              sys.exit(1)
+          print('✓ Date OK: ${{ inputs.target_date }}')
+          "
+
+      - name: Prepare NL scraper (decrypt main.py OR use plaintext nl_scraper.py)
+        env:
+          CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os, shutil, sys
+          from pathlib import Path
+
+          MAGIC   = b"PYENC1"
+          SALT    = 16
+          NONCE   = 12
+          ITER    = 600_000
+          src_enc = Path("main.py")
+          src_pln = Path("nl_scraper.py")
+          dst     = Path("/tmp/nl_scraper.py")
+
+          if src_enc.exists() and src_enc.read_bytes().startswith(MAGIC):
+              print("▸ main.py detected as encrypted (PYENC1) → decrypting …")
+              from cryptography.hazmat.primitives import hashes
+              from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              data = src_enc.read_bytes()
+              body = data[len(MAGIC):]
+              salt, nonce, ct = body[:SALT], body[SALT:SALT+NONCE], body[SALT+NONCE:]
+              pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
+              if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD is empty")
+              key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=ITER).derive(pw.encode())
+              try:
+                  dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
+              except Exception as exc:
+                  sys.exit(f"✗ Decrypt failed: {exc}")
+              print(f"✓ Decrypted main.py → {dst} ({dst.stat().st_size} bytes)")
+              sys.exit(0)
+
+          if src_pln.exists():
+              print("▸ main.py absent or not encrypted → using plaintext nl_scraper.py")
+              shutil.copyfile(src_pln, dst)
+              print(f"✓ Copied nl_scraper.py → {dst} ({dst.stat().st_size} bytes)")
+              sys.exit(0)
+
+          if src_enc.exists():
+              print("▸ main.py exists but is NOT encrypted → using as plaintext")
+              shutil.copyfile(src_enc, dst)
+              print(f"✓ Copied main.py → {dst} ({dst.stat().st_size} bytes)")
+              sys.exit(0)
+
+          sys.exit("✗ Neither main.py (encrypted) nor nl_scraper.py (plaintext) found in repo")
+          PY
+
+      - name: Run custom advance scrape (retry on push failure)
+        env:
+          TARGET_DATE:      ${{ inputs.target_date }}
+          GH_TOKEN:         ${{ secrets.NL_REPO_PAT }}
+          GH_REPO:          text2027mail/netherlands
+          GH_BRANCH:        main
+          FLARESOLVERR_URL: ''
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set +e
+          MAX_ATTEMPTS=3
+          for attempt in $(seq 1 $MAX_ATTEMPTS); do
+            echo "══════════ Attempt $attempt / $MAX_ATTEMPTS — NL custom advance ($TARGET_DATE) ══════════"
+            python -u /tmp/nl_scraper.py --mode-label advance --scope indian --chains vue,pathe,kinepolis,independent
+            rc=$?
+            case $rc in
+              0) echo "✓ Success on attempt $attempt"; exit 0 ;;
+              1) echo "✗ No data (rc=1) — not retrying"; exit 1 ;;
+              3) echo "✗ Auth/repo check failed (rc=3) — not retrying"; exit 3 ;;
+              2)
+                if [ $attempt -lt $MAX_ATTEMPTS ]; then
+                  wait=$((attempt * 30))
+                  echo "⚠ Push failed (rc=2) — retry in ${wait}s"
+                  sleep $wait
+                else
+                  echo "✗ Push failed after $MAX_ATTEMPTS attempts"; exit 2
+                fi ;;
+              *) echo "⚠ Unexpected rc=$rc — retry in 15s"; sleep 15 ;;
+            esac
+          done
+          exit 2
+
+      - name: Wipe prepared script
+        if: always()
+        run: rm -f /tmp/nl_scraper.py
